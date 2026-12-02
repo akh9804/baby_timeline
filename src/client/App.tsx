@@ -1,4 +1,8 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
+import Lightbox, { type Slide } from 'yet-another-react-lightbox';
+import Video from 'yet-another-react-lightbox/plugins/video';
+import Zoom from 'yet-another-react-lightbox/plugins/zoom';
+import 'yet-another-react-lightbox/styles.css';
 import { uploadFile, videoContentType } from './media-upload';
 
 interface Child {
@@ -77,6 +81,26 @@ interface UploadItem {
 
 const imageTypes = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
 const videoTypes = new Set(['video/mp4', 'video/quicktime', 'video/webm']);
+
+function MediaPreview({ media }: { media: TimelineMedia }) {
+  const thumbnail = `/media/${media.id}/thumbnail`;
+  if (videoTypes.has(media.contentType ?? '')) {
+    return (
+      <>
+        {media.thumbnailContentType ? (
+          <img src={thumbnail} alt="" loading="lazy" />
+        ) : (
+          <video src={`/media/${media.id}/file`} muted playsInline preload="metadata" aria-hidden="true" />
+        )}
+        <span className="video-badge" aria-hidden="true">
+          ▶
+        </span>
+      </>
+    );
+  }
+  if (imageTypes.has(media.contentType ?? '')) return <img src={thumbnail} alt="" loading="lazy" />;
+  return <span>{media.filename}</span>;
+}
 
 function localDateTime() {
   const date = new Date();
@@ -211,11 +235,7 @@ function App() {
   const [birthDate, setBirthDate] = useState('');
   const [isEditingChild, setIsEditingChild] = useState(false);
   const [isAddingChild, setIsAddingChild] = useState(false);
-  const [viewerMedia, setViewerMedia] = useState<TimelineMedia | null>(null);
-  const [viewerMediaItems, setViewerMediaItems] = useState<TimelineMedia[]>([]);
-  const [isViewerThumbnailLoaded, setIsViewerThumbnailLoaded] = useState(false);
-  const [isViewerOriginalLoaded, setIsViewerOriginalLoaded] = useState(false);
-  const viewerTouchStartX = useRef<number | null>(null);
+  const [viewer, setViewer] = useState<{ open: boolean; index: number; slides: Slide[] } | null>(null);
   const [commentAuthor, setCommentAuthor] = useState('');
   const [commentContent, setCommentContent] = useState('');
   const [editingCommentId, setEditingCommentId] = useState<number | null>(null);
@@ -278,33 +298,6 @@ function App() {
     if (isAuthenticated) void loadTimeline();
   }, [isAuthenticated]);
 
-  useEffect(() => {
-    if (!viewerMedia) {
-      setIsViewerThumbnailLoaded(false);
-      setIsViewerOriginalLoaded(false);
-      return;
-    }
-
-    setIsViewerThumbnailLoaded(false);
-    setIsViewerOriginalLoaded(false);
-    if (videoTypes.has(viewerMedia.contentType ?? '')) {
-      setIsViewerThumbnailLoaded(true);
-      setIsViewerOriginalLoaded(true);
-      return;
-    }
-    const thumbnail = new Image();
-    const original = new Image();
-    thumbnail.onload = () => setIsViewerThumbnailLoaded(true);
-    original.onload = () => setIsViewerOriginalLoaded(true);
-    thumbnail.src = `/media/${viewerMedia.id}/thumbnail`;
-    original.src = `/media/${viewerMedia.id}/file`;
-
-    return () => {
-      thumbnail.onload = null;
-      original.onload = null;
-    };
-  }, [viewerMedia]);
-
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     setIsLoggingIn(true);
@@ -340,6 +333,7 @@ function App() {
     setChildren([]);
     setSelectedChildId(null);
     setLegacyMedia([]);
+    setViewer(null);
     setIsLoanPage(false);
     setLoan(null);
     setErrorMessage('');
@@ -697,32 +691,29 @@ function App() {
     const supportedMedia = mediaItems.filter(
       (item) => imageTypes.has(item.contentType ?? '') || videoTypes.has(item.contentType ?? ''),
     );
-    setViewerMediaItems(supportedMedia);
-    setViewerMedia(media);
-  }
+    const index = supportedMedia.findIndex((item) => item.id === media.id);
+    if (index < 0) return;
 
-  function closeViewer() {
-    setViewerMedia(null);
-    setViewerMediaItems([]);
-  }
+    const slides = supportedMedia.map<Slide>((item) => {
+      const src = `/media/${item.id}/file`;
+      const width = item.width ?? undefined;
+      const height = item.height ?? undefined;
 
-  function moveViewer(direction: -1 | 1) {
-    if (!viewerMedia) return;
-    const currentIndex = viewerMediaItems.findIndex((media) => media.id === viewerMedia.id);
-    const nextMedia = viewerMediaItems[currentIndex + direction];
-    if (nextMedia) setViewerMedia(nextMedia);
-  }
-
-  function handleViewerTouchStart(event: React.TouchEvent<HTMLDivElement>) {
-    viewerTouchStartX.current = event.touches[0]?.clientX ?? null;
-  }
-
-  function handleViewerTouchEnd(event: React.TouchEvent<HTMLDivElement>) {
-    const startX = viewerTouchStartX.current;
-    viewerTouchStartX.current = null;
-    const endX = event.changedTouches[0]?.clientX;
-    if (startX === null || endX === undefined || Math.abs(endX - startX) < 50) return;
-    moveViewer(endX < startX ? 1 : -1);
+      if (item.contentType && videoTypes.has(item.contentType)) {
+        return {
+          type: 'video',
+          // Let the browser inspect MOV files even if it rejects the QuickTime MIME hint.
+          sources: [
+            { src, type: item.contentType === 'video/quicktime' ? 'application/octet-stream' : item.contentType },
+          ],
+          poster: item.thumbnailContentType ? `/media/${item.id}/thumbnail` : undefined,
+          width,
+          height,
+        };
+      }
+      return { src, alt: item.filename, width, height };
+    });
+    setViewer({ open: true, index, slides });
   }
 
   if (isCheckingSession) return <div className="empty-state skeleton">가족 앨범을 확인하고 있어요…</div>;
@@ -1259,30 +1250,18 @@ function App() {
           ) : (
             <div className="gallery-grid">
               {galleryItems.map((media) => {
-                const fileUrl = `/media/${media.id}/file`;
-                const isImage = imageTypes.has(media.contentType ?? '');
                 const isVideo = videoTypes.has(media.contentType ?? '');
-                const previewUrl = isImage ? `/media/${media.id}/thumbnail` : fileUrl;
 
                 return (
                   <article className={`gallery-tile${isVideo ? ' video-gallery-tile' : ''}`} key={media.id}>
-                    {isImage ? (
-                      <button
-                        className="gallery-image-button"
-                        type="button"
-                        onClick={() => openViewer(media, galleryItems)}
-                        aria-label={`${media.filename} 크게 보기`}
-                      >
-                        <img src={previewUrl} alt={media.filename} loading="lazy" />
-                      </button>
-                    ) : isVideo ? (
-                      <video src={fileUrl} controls preload="metadata" aria-label={media.filename} />
-                    ) : null}
-                    {isVideo && (
-                      <span className="video-badge" aria-hidden="true">
-                        ▶
-                      </span>
-                    )}
+                    <button
+                      className="gallery-media-button"
+                      type="button"
+                      onClick={() => openViewer(media, galleryItems)}
+                      aria-label={`${media.filename} 크게 보기`}
+                    >
+                      <MediaPreview media={media} />
+                    </button>
                     <span className="gallery-caption">
                       <span>{media.momentTitle}</span>
                       <time dateTime={media.occurredAt}>{formatDate(media.occurredAt)}</time>
@@ -1339,31 +1318,17 @@ function App() {
                     <h2>{moment.title}</h2>
                     {moment.description && <p className="moment-description">{moment.description}</p>}
                     <div className={`media-grid${moment.media.length === 1 ? ' single' : ''}`}>
-                      {moment.media.map((media) => {
-                        const fileUrl = `/media/${media.id}/file`;
-                        const previewUrl = imageTypes.has(media.contentType ?? '')
-                          ? `/media/${media.id}/thumbnail`
-                          : fileUrl;
-                        return (
-                          <button
-                            className="media-tile"
-                            type="button"
-                            key={media.id}
-                            onClick={() =>
-                              (imageTypes.has(media.contentType ?? '') || videoTypes.has(media.contentType ?? '')) &&
-                              openViewer(media, moment.media)
-                            }
-                          >
-                            {imageTypes.has(media.contentType ?? '') ? (
-                              <img src={previewUrl} alt={media.filename} loading="lazy" />
-                            ) : videoTypes.has(media.contentType ?? '') ? (
-                              <video src={fileUrl} controls preload="metadata" aria-label={media.filename} />
-                            ) : (
-                              <span>{media.filename}</span>
-                            )}
-                          </button>
-                        );
-                      })}
+                      {moment.media.map((media) => (
+                        <button
+                          className="media-tile"
+                          type="button"
+                          key={media.id}
+                          onClick={() => openViewer(media, moment.media)}
+                          aria-label={`${media.filename} 크게 보기`}
+                        >
+                          <MediaPreview media={media} />
+                        </button>
+                      ))}
                     </div>
                     <section className="comments" aria-label={`${moment.title} 댓글`}>
                       <div className="comments-heading">
@@ -1502,69 +1467,25 @@ function App() {
         )}
         <p className="album-footer">작은 날들, 오래 남을 이야기.</p>
       </main>
-      {viewerMedia && (
-        <div
-          className="viewer-backdrop"
-          role="dialog"
-          aria-label={`${viewerMedia.filename} 크게 보기`}
-          onClick={closeViewer}
-        >
-          <div
-            className="viewer-panel"
-            onClick={(event) => event.stopPropagation()}
-            onTouchStart={handleViewerTouchStart}
-            onTouchEnd={handleViewerTouchEnd}
-          >
-            <button className="viewer-close" type="button" onClick={closeViewer} aria-label="확대 보기 닫기">
-              ×
-            </button>
-            {viewerMediaItems.length > 1 && (
-              <>
-                <button
-                  className="viewer-nav viewer-nav-previous"
-                  type="button"
-                  onClick={() => moveViewer(-1)}
-                  disabled={viewerMediaItems.findIndex((media) => media.id === viewerMedia.id) === 0}
-                  aria-label="이전 미디어"
-                >
-                  ‹
-                </button>
-                <button
-                  className="viewer-nav viewer-nav-next"
-                  type="button"
-                  onClick={() => moveViewer(1)}
-                  disabled={
-                    viewerMediaItems.findIndex((media) => media.id === viewerMedia.id) === viewerMediaItems.length - 1
-                  }
-                  aria-label="다음 미디어"
-                >
-                  ›
-                </button>
-              </>
-            )}
-            {videoTypes.has(viewerMedia.contentType ?? '') ? (
-              <video
-                src={`/media/${viewerMedia.id}/file`}
-                poster={viewerMedia.thumbnailContentType ? `/media/${viewerMedia.id}/thumbnail` : undefined}
-                controls
-                autoPlay
-                preload="metadata"
-                aria-label={viewerMedia.filename}
-              />
-            ) : isViewerThumbnailLoaded ? (
-              <>
-                <img
-                  src={isViewerOriginalLoaded ? `/media/${viewerMedia.id}/file` : `/media/${viewerMedia.id}/thumbnail`}
-                  alt={viewerMedia.filename}
-                  decoding="async"
-                />
-                {!isViewerOriginalLoaded && <span className="viewer-loading">고화질 이미지를 불러오는 중…</span>}
-              </>
-            ) : (
-              <span className="viewer-spinner" role="status" aria-label="이미지를 불러오는 중" />
-            )}
-          </div>
-        </div>
+      {viewer && (
+        <Lightbox
+          open={viewer.open}
+          close={() => setViewer({ ...viewer, open: false })}
+          index={viewer.index}
+          slides={viewer.slides}
+          plugins={[Video, Zoom]}
+          carousel={{ finite: true, preload: 1 }}
+          controller={{ aria: true, closeOnBackdropClick: true }}
+          video={{ autoPlay: true, playsInline: true, preload: 'metadata' }}
+          labels={{
+            Lightbox: '미디어 크게 보기',
+            Close: '확대 보기 닫기',
+            Previous: '이전 미디어',
+            Next: '다음 미디어',
+            'Zoom in': '사진 확대',
+            'Zoom out': '사진 축소',
+          }}
+        />
       )}
     </>
   );
