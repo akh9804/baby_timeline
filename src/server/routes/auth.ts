@@ -1,10 +1,22 @@
+import { normalizeIP } from '@fastify/rate-limit';
 import type { FastifyPluginAsync, FastifyRequest } from 'fastify';
 import { createHash, randomUUID, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
 import type { AuthenticationAccount, UserRole } from '../authentication.js';
 
 const sessionCookieName = 'baby_timeline_session';
 const sessionLifetimeSeconds = 60 * 60 * 24 * 7;
 const sessionLifetimeMs = sessionLifetimeSeconds * 1000;
+const localTunnelAddresses = new Set(['::1', '127.0.0.1', '::ffff:127.0.0.1']);
+
+function loginRateLimitKey(request: FastifyRequest): string {
+  const visitorIp = request.headers['cf-connecting-ip'];
+  // cloudflared connects to Fastify over loopback. Only trust its header on that connection.
+  if (localTunnelAddresses.has(request.ip) && typeof visitorIp === 'string' && isIP(visitorIp)) {
+    return normalizeIP(visitorIp);
+  }
+  return normalizeIP(request.ip);
+}
 
 interface AuthRouteOptions {
   accounts: AuthenticationAccount[];
@@ -78,6 +90,7 @@ const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (fastify, options
         rateLimit: {
           max: 5,
           timeWindow: '15 minutes',
+          keyGenerator: loginRateLimitKey,
         },
       },
       schema: {

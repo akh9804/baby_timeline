@@ -82,6 +82,7 @@ test('POST /auth/login limits password attempts by client IP', async (t) => {
         method: 'POST',
         url: '/auth/login',
         remoteAddress: '192.0.2.25',
+        headers: { 'cf-connecting-ip': `203.0.113.${attempt + 1}` },
         payload: { password: 'incorrect-family-password' },
       }),
     );
@@ -91,6 +92,28 @@ test('POST /auth/login limits password attempts by client IP', async (t) => {
     responses.map(({ statusCode }) => statusCode),
     [401, 401, 401, 401, 401, 429],
   );
+});
+
+test('POST /auth/login gives Cloudflare Tunnel visitors separate limits', async (t) => {
+  const app = buildApp({ databasePath: ':memory:', authentication: testAuthentication });
+  t.after(() => app.close());
+
+  const login = (visitorIp: string, password: string) =>
+    app.inject({
+      method: 'POST',
+      url: '/auth/login',
+      remoteAddress: '::1',
+      headers: { 'cf-connecting-ip': visitorIp },
+      payload: { username: 'test-admin@example.com', password },
+    });
+
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    assert.equal((await login('203.0.113.10', 'incorrect-password')).statusCode, 401);
+  }
+  const limited = await login('203.0.113.10', 'test-family-password');
+  assert.equal(limited.statusCode, 429);
+  assert.ok(Number(limited.headers['retry-after']) > 0);
+  assert.equal((await login('203.0.113.11', 'test-family-password')).statusCode, 200);
 });
 
 test('accepts any configured family password', async (t) => {
