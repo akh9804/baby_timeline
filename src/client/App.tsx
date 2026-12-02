@@ -702,10 +702,8 @@ function App() {
       if (item.contentType && videoTypes.has(item.contentType)) {
         return {
           type: 'video',
-          // Let the browser inspect MOV files even if it rejects the QuickTime MIME hint.
-          sources: [
-            { src, type: item.contentType === 'video/quicktime' ? 'application/octet-stream' : item.contentType },
-          ],
+          // Chrome may skip MOV sources with either a QuickTime or an octet-stream MIME hint.
+          sources: [{ src, type: item.contentType === 'video/quicktime' ? '' : item.contentType }],
           poster: item.thumbnailContentType ? `/media/${item.id}/thumbnail` : undefined,
           width,
           height,
