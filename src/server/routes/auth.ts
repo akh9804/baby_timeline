@@ -77,6 +77,12 @@ function findMatchingAccount(
 }
 
 const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (fastify, options) => {
+  const checkLoginLimit = fastify.createRateLimit({
+    max: 5,
+    timeWindow: '15 minutes',
+    keyGenerator: loginRateLimitKey,
+  });
+
   fastify.get('/auth/session', async (request) => {
     const session = isAuthenticatedSession(request, options.sessions);
 
@@ -86,13 +92,6 @@ const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (fastify, options
   fastify.post<{ Body: LoginBody }>(
     '/auth/login',
     {
-      config: {
-        rateLimit: {
-          max: 5,
-          timeWindow: '15 minutes',
-          keyGenerator: loginRateLimitKey,
-        },
-      },
       schema: {
         body: {
           type: 'object',
@@ -106,11 +105,23 @@ const authRoutes: FastifyPluginAsync<AuthRouteOptions> = async (fastify, options
       },
     },
     async (request, reply) => {
+      // Reserve an attempt before checking credentials so concurrent requests share the same limit.
+      const limit = await checkLoginLimit(request);
+      if (!limit.isAllowed && limit.isExceeded) {
+        await checkLoginLimit(request, { refund: true });
+        const minutes = Math.ceil(limit.ttlInSeconds / 60);
+        return reply
+          .header('retry-after', limit.ttlInSeconds)
+          .code(429)
+          .send({ message: `로그인 실패가 너무 많아요. ${minutes}분 후에 다시 시도해 주세요.` });
+      }
+
       const account = findMatchingAccount(request.body.username, request.body.password, options.accounts);
 
       if (!account) {
         return reply.code(401).send({ message: '비밀번호가 올바르지 않습니다.' });
       }
+      await checkLoginLimit(request, { refund: true });
 
       const sessionValue = randomUUID();
       const now = Date.now();

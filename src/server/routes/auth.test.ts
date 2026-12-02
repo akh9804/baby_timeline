@@ -70,31 +70,29 @@ test('authentication protects media routes and returns a signed session cookie a
   assert.equal(mediaAfterLogout.statusCode, 401);
 });
 
-test('POST /auth/login limits password attempts by client IP', async (t) => {
+test('POST /auth/login limits simultaneous attempts by client IP and ignores spoofed visitor addresses', async (t) => {
   const app = buildApp({ databasePath: ':memory:', authentication: testAuthentication });
   t.after(() => app.close());
 
-  const responses = [];
-
-  for (let attempt = 0; attempt < 6; attempt += 1) {
-    responses.push(
-      await app.inject({
+  const responses = await Promise.all(
+    Array.from({ length: 8 }, (_, attempt) =>
+      app.inject({
         method: 'POST',
         url: '/auth/login',
         remoteAddress: '192.0.2.25',
         headers: { 'cf-connecting-ip': `203.0.113.${attempt + 1}` },
         payload: { password: 'incorrect-family-password' },
       }),
-    );
-  }
+    ),
+  );
 
   assert.deepEqual(
-    responses.map(({ statusCode }) => statusCode),
-    [401, 401, 401, 401, 401, 429],
+    responses.map(({ statusCode }) => statusCode).sort((left, right) => left - right),
+    [401, 401, 401, 401, 401, 429, 429, 429],
   );
 });
 
-test('POST /auth/login gives Cloudflare Tunnel visitors separate limits', async (t) => {
+test('POST /auth/login counts only failures for each Cloudflare Tunnel visitor', async (t) => {
   const app = buildApp({ databasePath: ':memory:', authentication: testAuthentication });
   t.after(() => app.close());
 
@@ -107,9 +105,14 @@ test('POST /auth/login gives Cloudflare Tunnel visitors separate limits', async 
       payload: { username: 'test-admin@example.com', password },
     });
 
-  for (let attempt = 0; attempt < 5; attempt += 1) {
+  for (let attempt = 0; attempt < 6; attempt += 1) {
+    assert.equal((await login('203.0.113.10', 'test-family-password')).statusCode, 200);
+  }
+  for (let attempt = 0; attempt < 4; attempt += 1) {
     assert.equal((await login('203.0.113.10', 'incorrect-password')).statusCode, 401);
   }
+  assert.equal((await login('203.0.113.10', 'test-family-password')).statusCode, 200);
+  assert.equal((await login('203.0.113.10', 'incorrect-password')).statusCode, 401);
   const limited = await login('203.0.113.10', 'test-family-password');
   assert.equal(limited.statusCode, 429);
   assert.ok(Number(limited.headers['retry-after']) > 0);
