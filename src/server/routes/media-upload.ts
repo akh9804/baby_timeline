@@ -1,14 +1,14 @@
 import multipart from '@fastify/multipart';
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
 import { randomUUID } from 'node:crypto';
 import { createReadStream, createWriteStream } from 'node:fs';
-import { access, mkdir, rm, stat } from 'node:fs/promises';
+import { access, mkdir, rename, rm, stat } from 'node:fs/promises';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { createImageThumbnail, ImageProcessingError } from '../image-processing.js';
 import { createVideoThumbnail } from '../video-processing.js';
+import videoUploadRoutes, { maxMediaFileSize } from './video-upload.js';
 
-const maxFileSize = 1024 * 1024 * 1024;
 const mimeTypePattern = /^[a-z0-9][a-z0-9!#$&^_.+-]*\/[a-z0-9][a-z0-9!#$&^_.+-]*$/i;
 const previewableMediaTypes = new Set([
   'image/avif',
@@ -41,6 +41,63 @@ interface ByteRange {
   end: number;
 }
 
+export interface MediaToSave {
+  sourcePath: string;
+  storageKey: string;
+  filename: string;
+  contentType: string;
+  sizeBytes: number;
+  momentId: number | null;
+}
+
+export type SavedMedia = Awaited<ReturnType<typeof saveMedia>>;
+
+async function saveMedia(
+  fastify: FastifyInstance,
+  { sourcePath, storageKey, filename, contentType, sizeBytes, momentId }: MediaToSave,
+) {
+  const filePath = fastify.mediaStorage.resolvePath(storageKey);
+  const thumbnailPath = fastify.mediaStorage.resolvePath(`thumbnails/${storageKey}.webp`);
+  const videoThumbnailPath = fastify.mediaStorage.resolvePath(`thumbnails/${storageKey}.jpg`);
+  let thumbnailContentType: string | null = null;
+  let moved = false;
+
+  try {
+    if (momentId !== null && !fastify.db.prepare('SELECT id FROM moments WHERE id = ?').get(momentId)) {
+      throw Object.assign(new Error('Moment not found'), { statusCode: 404 });
+    }
+
+    if (imageMediaTypes.has(contentType)) {
+      await createImageThumbnail(sourcePath, thumbnailPath);
+      thumbnailContentType = 'image/webp';
+    } else if (videoMediaTypes.has(contentType)) {
+      try {
+        await createVideoThumbnail(sourcePath, videoThumbnailPath);
+        thumbnailContentType = 'image/jpeg';
+      } catch (error) {
+        fastify.log.warn({ err: error, filename }, 'Video thumbnail generation failed');
+      }
+    }
+
+    if (sourcePath !== filePath) {
+      await rename(sourcePath, filePath);
+      moved = true;
+    }
+    const result = fastify.db
+      .prepare(
+        `INSERT INTO media_items (filename, storage_key, content_type, thumbnail_content_type, size_bytes, moment_id)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+      )
+      .run(filename, storageKey, contentType, thumbnailContentType, sizeBytes, momentId);
+
+    return { id: Number(result.lastInsertRowid), filename, contentType, thumbnailContentType, sizeBytes };
+  } catch (error) {
+    if (moved) await rename(filePath, sourcePath);
+    await Promise.all([rm(thumbnailPath, { force: true }), rm(videoThumbnailPath, { force: true })]);
+    throw error;
+  }
+}
+
 function parseByteRange(value: string | undefined, size: number): ByteRange | null | 'invalid' {
   if (value === undefined) return null;
 
@@ -68,7 +125,7 @@ const mediaUploadRoutes: FastifyPluginAsync = async (fastify) => {
       files: 1,
       fields: 0,
       parts: 1,
-      fileSize: maxFileSize,
+      fileSize: maxMediaFileSize,
     },
   });
 
@@ -104,9 +161,6 @@ const mediaUploadRoutes: FastifyPluginAsync = async (fastify) => {
 
       const storageKey = randomUUID();
       const filePath = fastify.mediaStorage.resolvePath(storageKey);
-      const thumbnailPath = fastify.mediaStorage.resolvePath(`thumbnails/${storageKey}.webp`);
-      const videoThumbnailPath = fastify.mediaStorage.resolvePath(`thumbnails/${storageKey}.jpg`);
-      let thumbnailContentType: string | null = null;
       let sizeBytes = 0;
 
       await mkdir(fastify.mediaStorage.rootPath, { recursive: true });
@@ -122,54 +176,24 @@ const mediaUploadRoutes: FastifyPluginAsync = async (fastify) => {
         await pipeline(file.file, countBytes, createWriteStream(filePath, { flags: 'wx' }));
 
         if (file.file.truncated) {
-          const error = new Error(`Uploaded file exceeds the ${maxFileSize} byte limit`);
+          const error = new Error(`Uploaded file exceeds the ${maxMediaFileSize} byte limit`);
           Object.assign(error, { statusCode: 413 });
           throw error;
         }
 
         const contentType = mimeTypePattern.test(file.mimetype) ? file.mimetype : 'application/octet-stream';
-
-        if (imageMediaTypes.has(contentType)) {
-          await createImageThumbnail(filePath, thumbnailPath);
-          thumbnailContentType = 'image/webp';
-        } else if (videoMediaTypes.has(contentType)) {
-          try {
-            await createVideoThumbnail(filePath, videoThumbnailPath);
-            thumbnailContentType = 'image/jpeg';
-          } catch (error) {
-            fastify.log.warn({ err: error, filename: file.filename }, 'Video thumbnail generation failed');
-            await rm(videoThumbnailPath, { force: true });
-          }
-        }
-
         const momentId = request.query.momentId ? Number(request.query.momentId) : null;
-        if (momentId !== null) {
-          const moment = fastify.db.prepare('SELECT id FROM moments WHERE id = ?').get(momentId);
-          if (!moment) {
-            throw Object.assign(new Error('Moment not found'), { statusCode: 404 });
-          }
-        }
-
-        const result = fastify.db
-          .prepare(
-            `
-            INSERT INTO media_items (filename, storage_key, content_type, thumbnail_content_type, size_bytes, moment_id)
-            VALUES (?, ?, ?, ?, ?, ?)
-          `,
-          )
-          .run(file.filename, storageKey, contentType, thumbnailContentType, sizeBytes, momentId);
-
-        return reply.code(201).send({
-          id: Number(result.lastInsertRowid),
+        const media = await saveMedia(fastify, {
+          sourcePath: filePath,
+          storageKey,
           filename: file.filename,
           contentType,
-          thumbnailContentType,
           sizeBytes,
+          momentId,
         });
+        return reply.code(201).send(media);
       } catch (error) {
         await rm(filePath, { force: true });
-        await rm(thumbnailPath, { force: true });
-        await rm(videoThumbnailPath, { force: true });
 
         if (error instanceof ImageProcessingError) {
           return reply.code(422).send({ message: 'The uploaded file is not a valid supported image' });
@@ -179,6 +203,8 @@ const mediaUploadRoutes: FastifyPluginAsync = async (fastify) => {
       }
     },
   );
+
+  fastify.register(videoUploadRoutes, { saveMedia });
 
   fastify.delete<{ Params: { id: string } }>(
     '/media/:id',

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { uploadFile, videoContentType } from './media-upload';
 
 interface Child {
   id: number;
@@ -71,6 +72,7 @@ interface UploadItem {
   previewUrl: string | null;
   progress: number;
   status: UploadStatus;
+  videoUploadId?: string;
 }
 
 const imageTypes = new Set(['image/avif', 'image/gif', 'image/jpeg', 'image/png', 'image/webp']);
@@ -118,24 +120,6 @@ function formatFileSize(size: number) {
 
 function formatWon(amount: number) {
   return `${new Intl.NumberFormat('ko-KR').format(amount)}원`;
-}
-
-function uploadFile(file: File, momentId: number, onProgress: (progress: number) => void) {
-  return new Promise<void>((resolve, reject) => {
-    const request = new XMLHttpRequest();
-    request.open('POST', `/media/upload?momentId=${momentId}`);
-    request.upload.addEventListener('progress', (event) => {
-      if (event.lengthComputable) onProgress(Math.round((event.loaded / event.total) * 100));
-    });
-    request.addEventListener('load', () => {
-      if (request.status >= 200 && request.status < 300) resolve();
-      else reject(new Error(`${file.name} 파일을 저장하지 못했어요.`));
-    });
-    request.addEventListener('error', () => reject(new Error(`${file.name} 파일을 업로드하지 못했어요.`)));
-    const formData = new FormData();
-    formData.set('file', file);
-    request.send(formData);
-  });
 }
 
 type AdminPage = 'timeline' | 'loan';
@@ -500,12 +484,17 @@ function App() {
   }
 
   function selectChild(childId: number) {
+    if (isSaving) return;
     setSelectedChildId(childId);
     resetMomentForm();
     void loadTimeline(undefined, childId);
   }
 
   function beginMomentEdit(moment: Moment) {
+    if (isSaving) return;
+    if (editingMomentId !== moment.id && uploadItems.some((item) => item.videoUploadId || item.status === 'done')) {
+      resetMomentForm();
+    }
     setEditingMomentId(moment.id);
     setRecordTitle(moment.title);
     setRecordDescription(moment.description ?? '');
@@ -530,7 +519,7 @@ function App() {
       return files.map((file, index) => ({
         id: `${file.name}-${file.lastModified}-${index}`,
         file,
-        previewUrl: file.type.startsWith('image/') || file.type.startsWith('video/') ? URL.createObjectURL(file) : null,
+        previewUrl: file.type.startsWith('image/') || videoContentType(file) ? URL.createObjectURL(file) : null,
         progress: 0,
         status: 'pending' as UploadStatus,
       }));
@@ -565,16 +554,28 @@ function App() {
       if (!response.ok) throw new Error('기록을 저장하지 못했어요.');
       const moment = (await response.json()) as Moment;
       if (uploadItems.length > 0) {
+        setEditingMomentId(moment.id);
         for (const item of uploadItems) {
+          if (item.status === 'done') continue;
           setUploadItems((current) =>
             current.map((entry) => (entry.id === item.id ? { ...entry, status: 'uploading' } : entry)),
           );
           try {
-            await uploadFile(item.file, moment.id, (progress) => {
-              setUploadItems((current) =>
-                current.map((entry) => (entry.id === item.id ? { ...entry, progress } : entry)),
-              );
-            });
+            await uploadFile(
+              item.file,
+              moment.id,
+              (progress) => {
+                setUploadItems((current) =>
+                  current.map((entry) => (entry.id === item.id ? { ...entry, progress } : entry)),
+                );
+              },
+              item.videoUploadId,
+              (videoUploadId) => {
+                setUploadItems((current) =>
+                  current.map((entry) => (entry.id === item.id ? { ...entry, videoUploadId } : entry)),
+                );
+              },
+            );
             setUploadItems((current) =>
               current.map((entry) => (entry.id === item.id ? { ...entry, progress: 100, status: 'done' } : entry)),
             );
@@ -1113,6 +1114,7 @@ function App() {
                 <input
                   type="file"
                   accept="image/*,video/*"
+                  disabled={isSaving}
                   multiple
                   onChange={(event) => {
                     selectUploadFiles(Array.from(event.currentTarget.files ?? []));
@@ -1129,7 +1131,7 @@ function App() {
                   {uploadItems.map((item) => (
                     <div className="upload-item" key={item.id}>
                       {item.previewUrl &&
-                        (item.file.type.startsWith('video/') ? (
+                        (videoContentType(item.file) ? (
                           <video src={item.previewUrl} muted preload="metadata" />
                         ) : (
                           <img src={item.previewUrl} alt="" />
@@ -1172,7 +1174,7 @@ function App() {
                   {isSaving ? '저장하는 중…' : editingMomentId ? '기록 수정하기' : '기록 남기기'}
                 </button>
                 {editingMomentId && (
-                  <button className="button secondary" type="button" onClick={resetMomentForm}>
+                  <button className="button secondary" type="button" onClick={resetMomentForm} disabled={isSaving}>
                     취소
                   </button>
                 )}
