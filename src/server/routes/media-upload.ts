@@ -52,6 +52,22 @@ export interface MediaToSave {
 
 export type SavedMedia = Awaited<ReturnType<typeof saveMedia>>;
 
+const videoThumbnailJobs = new Map<string, Promise<void>>();
+
+async function ensureVideoThumbnail(sourcePath: string, thumbnailPath: string) {
+  const currentJob = videoThumbnailJobs.get(thumbnailPath);
+  if (currentJob) return currentJob;
+
+  const job = createVideoThumbnail(sourcePath, thumbnailPath);
+  videoThumbnailJobs.set(thumbnailPath, job);
+
+  try {
+    await job;
+  } finally {
+    videoThumbnailJobs.delete(thumbnailPath);
+  }
+}
+
 async function saveMedia(
   fastify: FastifyInstance,
   { sourcePath, storageKey, filename, contentType, sizeBytes, momentId }: MediaToSave,
@@ -355,13 +371,42 @@ const mediaUploadRoutes: FastifyPluginAsync = async (fastify) => {
         return reply.code(404).send({ message: 'Media thumbnail not found' });
       }
 
-      if (isVideo && mediaItem.thumbnailContentType !== 'image/jpeg') {
-        return reply.code(404).send({ message: 'Video poster not found' });
+      if (isVideo) {
+        const thumbnailPath = fastify.mediaStorage.resolvePath(`thumbnails/${mediaItem.storageKey}.jpg`);
+
+        try {
+          await access(thumbnailPath);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+
+          try {
+            await ensureVideoThumbnail(fastify.mediaStorage.resolvePath(mediaItem.storageKey), thumbnailPath);
+            fastify.db
+              .prepare("UPDATE media_items SET thumbnail_content_type = 'image/jpeg' WHERE id = ?")
+              .run(Number(request.params.id));
+          } catch (thumbnailError) {
+            fastify.log.warn(
+              { err: thumbnailError, mediaId: Number(request.params.id) },
+              'Video thumbnail generation failed',
+            );
+            return reply.code(404).send({ message: 'Video poster not found' });
+          }
+        }
+
+        fastify.db
+          .prepare(
+            "UPDATE media_items SET thumbnail_content_type = 'image/jpeg' WHERE id = ? AND thumbnail_content_type IS NULL",
+          )
+          .run(Number(request.params.id));
+
+        return reply
+          .header('content-type', 'image/jpeg')
+          .header('content-disposition', 'inline')
+          .header('x-content-type-options', 'nosniff')
+          .send(createReadStream(thumbnailPath));
       }
 
-      let thumbnailPath = fastify.mediaStorage.resolvePath(
-        `thumbnails/${mediaItem.storageKey}.${mediaItem.thumbnailContentType === 'image/jpeg' ? 'jpg' : 'webp'}`,
-      );
+      let thumbnailPath = fastify.mediaStorage.resolvePath(`thumbnails/${mediaItem.storageKey}.webp`);
       let contentType = mediaItem.thumbnailContentType ?? 'image/webp';
 
       try {

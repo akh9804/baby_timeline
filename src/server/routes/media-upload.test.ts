@@ -190,6 +190,53 @@ test('POST /media/upload stores and serves an FFmpeg-generated video poster', as
   assert.equal(posterMetadata.height, 180);
 });
 
+test('GET /media/:id/thumbnail creates and records a poster for an older video', async (t) => {
+  const storageRoot = await mkdtemp(join(tmpdir(), 'baby-timeline-legacy-video-poster-'));
+  const app = await buildApp({ databasePath: ':memory:', mediaStorageRoot: storageRoot });
+  const originalFfmpegPath = process.env.FFMPEG_PATH;
+  const poster = await sharp({
+    create: { width: 320, height: 180, channels: 3, background: { r: 155, g: 125, b: 95 } },
+  })
+    .jpeg()
+    .toBuffer();
+  const fakeFfmpegPath = join(storageRoot, 'fake-ffmpeg.mjs');
+  const storageKey = 'legacy-video';
+  await writeFile(join(storageRoot, storageKey), Buffer.from('video bytes'));
+  await writeFile(
+    fakeFfmpegPath,
+    `#!/usr/bin/env node\nimport { writeFile } from 'node:fs/promises';\nawait writeFile(process.argv.at(-1), Buffer.from('${poster.toString('base64')}', 'base64'));\n`,
+  );
+  await chmod(fakeFfmpegPath, 0o755);
+  process.env.FFMPEG_PATH = fakeFfmpegPath;
+  const result = app.db
+    .prepare(
+      'INSERT INTO media_items (filename, storage_key, content_type, thumbnail_content_type, size_bytes) VALUES (?, ?, ?, NULL, ?)',
+    )
+    .run('legacy-video.mp4', storageKey, 'video/mp4', Buffer.byteLength('video bytes'));
+  t.after(async () => {
+    if (originalFfmpegPath === undefined) {
+      delete process.env.FFMPEG_PATH;
+    } else {
+      process.env.FFMPEG_PATH = originalFfmpegPath;
+    }
+
+    await app.close();
+    await rm(storageRoot, { recursive: true, force: true });
+  });
+
+  const mediaId = Number(result.lastInsertRowid);
+  const response = await app.inject({ method: 'GET', url: `/media/${mediaId}/thumbnail` });
+  const metadata = await sharp(response.rawPayload).metadata();
+  const mediaRow = app.db
+    .prepare('SELECT thumbnail_content_type AS thumbnailContentType FROM media_items WHERE id = ?')
+    .get(mediaId) as { thumbnailContentType: string | null } | undefined;
+
+  assert.equal(response.statusCode, 200);
+  assert.equal(response.headers['content-type'], 'image/jpeg');
+  assert.equal(metadata.format, 'jpeg');
+  assert.equal(mediaRow?.thumbnailContentType, 'image/jpeg');
+});
+
 test('POST /media/upload rejects invalid image bytes and removes the partial upload', async (t) => {
   const storageRoot = await mkdtemp(join(tmpdir(), 'baby-timeline-invalid-image-'));
   const app = await buildApp({ databasePath: ':memory:', mediaStorageRoot: storageRoot });

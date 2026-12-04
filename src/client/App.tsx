@@ -87,11 +87,7 @@ function MediaPreview({ media }: { media: TimelineMedia }) {
   if (videoTypes.has(media.contentType ?? '')) {
     return (
       <>
-        {media.thumbnailContentType ? (
-          <img src={thumbnail} alt="" loading="lazy" />
-        ) : (
-          <video src={`/media/${media.id}/file`} muted playsInline preload="metadata" aria-hidden="true" />
-        )}
+        <VideoThumbnail src={thumbnail} />
         <span className="video-badge" aria-hidden="true">
           ▶
         </span>
@@ -100,6 +96,18 @@ function MediaPreview({ media }: { media: TimelineMedia }) {
   }
   if (imageTypes.has(media.contentType ?? '')) return <img src={thumbnail} alt="" loading="lazy" />;
   return <span>{media.filename}</span>;
+}
+
+function VideoThumbnail({ src }: { src: string }) {
+  const [failed, setFailed] = useState(false);
+
+  return failed ? (
+    <span className="video-thumbnail-placeholder" aria-hidden="true">
+      ▶
+    </span>
+  ) : (
+    <img src={src} alt="" loading="lazy" onError={() => setFailed(true)} />
+  );
 }
 
 function localDateTime() {
@@ -704,7 +712,7 @@ function App() {
           type: 'video',
           // Chrome may skip MOV sources with either a QuickTime or an octet-stream MIME hint.
           sources: [{ src, type: item.contentType === 'video/quicktime' ? '' : item.contentType }],
-          poster: item.thumbnailContentType ? `/media/${item.id}/thumbnail` : undefined,
+          poster: `/media/${item.id}/thumbnail`,
           width,
           height,
         };

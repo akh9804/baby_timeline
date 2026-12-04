@@ -17,6 +17,8 @@
     <string>/Users/kwanghoonahn/Desktop/baby_timeline/dist/client</string>
     <key>DATABASE_PATH</key>
     <string>/Users/kwanghoonahn/Desktop/baby_timeline/data/family-media.db</string>
+    <key>FFMPEG_PATH</key>
+    <string>/opt/homebrew/bin/ffmpeg</string>
     <key>MEDIA_STORAGE_ROOT</key>
     <string>/Users/kwanghoonahn/Desktop/baby_timeline/media</string>
   </dict>
